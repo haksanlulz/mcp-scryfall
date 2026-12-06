@@ -75,7 +75,7 @@ describe("mcp-scryfall server", () => {
     expect(bodyOf(res).set).toBe("2x2");
   });
 
-  // A /cards/named hit is ONE printing (the most recent unless `set` was
+  // A /cards/named hit is ONE printing (Scryfall's default, usually the newest, unless `set` was
   // given), and the raw object says so only through `reprint: true` sitting
   // next to `set_name`. A 30B local model driving this server through mcp-chat
   // read "set_name: Marvel Super Heroes Commander" as where Lightning Bolt

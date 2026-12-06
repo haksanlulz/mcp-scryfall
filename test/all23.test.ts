@@ -164,7 +164,11 @@ it("ALL-3 fetch installs a 15000 ms deadline", async () => {
   const controller = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
   const fetchMock = vi.fn(async (_url: unknown, init: RequestInit) => {
-    expect(init.signal).toBe(controller.signal);
+    // The request signal combines this deadline with the call's cancellation
+    // signal, so assert that the deadline firing aborts it.
+    expect(init.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(init.signal?.aborted).toBe(true);
     return response({ name: "Example" });
   });
   vi.stubGlobal("fetch", fetchMock);

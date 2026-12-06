@@ -79,7 +79,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (the most recent) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
+    "description": "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (Scryfall's default printing for that name: usually, but not always, the newest) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -102,7 +102,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — the most recent unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
+    "description": "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — Scryfall's default printing for that name (usually, but not always, the newest; `printings` lists them all) unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

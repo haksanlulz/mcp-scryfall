@@ -289,3 +289,68 @@ describe("test environment", () => {
     expect(Object.keys(process.env).filter((k) => k.startsWith("SCRYFALL_"))).toEqual([]);
   });
 });
+
+describe("printings list includes variations", () => {
+  it("asks the prints search for variations too", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: any) => {
+        urls.push(String(url));
+        return urls.length === 1 ? res(DELVER) : res({ object: "list", total_cards: 0, data: [] });
+      }),
+    );
+    const client = await connect();
+    await client.callTool({ name: "card_named", arguments: { name: "Delver of Secrets" } });
+    expect(urls[1]).toContain("unique=prints");
+    expect(urls[1]).toContain("include_variations=true");
+  });
+});
+
+describe("cancellation", () => {
+  it("a cancelled card_collection issues no further chunk POSTs", async () => {
+    let posts = 0;
+    const ac = new AbortController();
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      // cancel while the first chunk's POST is in flight
+      if (++posts === 1) setTimeout(() => ac.abort(), 20);
+      await new Promise((r) => setTimeout(r, 50));
+      return res({ data: [], not_found: [] });
+    }));
+    const client = await connect();
+    const ids = Array.from({ length: 151 }, (_, i) => `Card ${i}`);
+    const call = client
+      .callTool({ name: "card_collection", arguments: { identifiers: ids } }, undefined, { signal: ac.signal })
+      .catch((e) => e);
+    await call;
+    const atCancel = posts;
+    await new Promise((r) => setTimeout(r, 1_500));
+    expect(atCancel).toBe(1);
+    expect(posts).toBe(1);
+  });
+
+  it("aborts the in-flight request and does not retry it", async () => {
+    const signals: AbortSignal[] = [];
+    const fetchMock = vi.fn((_url: any, init: any) => {
+      signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        const t = setTimeout(() => resolve(res({ object: "list", data: [] })), 300);
+        init.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(init.signal.reason);
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = await connect();
+    const ac = new AbortController();
+    const call = client
+      .callTool({ name: "card_rulings", arguments: { id: "x" } }, undefined, { signal: ac.signal })
+      .catch((e) => e);
+    setTimeout(() => ac.abort(), 20);
+    await call;
+    await new Promise((r) => setTimeout(r, 1_500));
+    expect(signals[0]?.aborted).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

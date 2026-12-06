@@ -151,7 +151,11 @@ export function clearScryfallCache(): void {
 
 // single owner of the fetch shape (UA, Accept, timeout, JSON + error handling);
 // GET by default, POST with a JSON body when one is given
-async function scryfallRequest(path: string, body?: unknown): Promise<any> {
+//
+// `signal` is the MCP request's cancellation signal. A cancelled call issues no
+// further request: it is checked when the call reaches the head of the queue and
+// before every attempt, and it aborts the request in flight.
+async function scryfallRequest(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   if (cacheable(path, body)) {
     const hit = cacheGet(path);
     // a cache hit skips the rate limiter too: nothing leaves the process, so
@@ -159,13 +163,14 @@ async function scryfallRequest(path: string, body?: unknown): Promise<any> {
     if (hit !== undefined) return hit;
   }
   return rateLimited(async () => {
+    signal?.throwIfAborted();
     // Checked again inside the queue: an identical GET queued behind this one's
     // twin saw an empty cache when it was queued, and the twin may have filled it.
     if (cacheable(path, body)) {
       const hit = cacheGet(path);
       if (hit !== undefined) return hit;
     }
-    return attemptWithRetry(path, body);
+    return attemptWithRetry(path, body, signal);
   });
 }
 
@@ -213,7 +218,7 @@ function retryAfterMs(res: Response): number | null {
   return Number.isFinite(secs) && secs >= 0 ? Math.min(secs * 1000, 10_000) : null;
 }
 
-async function attemptWithRetry(path: string, body?: unknown): Promise<any> {
+async function attemptWithRetry(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   // This call's Retry-After budget starts empty. Without the reset, an earlier
   // call that exhausted the attempt cap with a Retry-After still pending hands
   // its wait to this one.
@@ -227,8 +232,9 @@ async function attemptWithRetry(path: string, body?: unknown): Promise<any> {
       await new Promise((r) => setTimeout(r, Math.max(pendingRetryAfter ?? 0, wait)));
       pendingRetryAfter = null;
     }
+    signal?.throwIfAborted();
     try {
-      return await attemptOnce(path, body);
+      return await attemptOnce(path, body, signal);
     } catch (err) {
       lastError = err;
       if (!(err instanceof RetryableError)) throw err;
@@ -250,10 +256,15 @@ class RetryableError extends Error {
 // un-retried on purpose -- the same reasoning as 404. A non-JSON 429 or 5xx is
 // different: a gateway or CDN in front of Scryfall answers those with an HTML page,
 // and the status, not the body, says whether to try again.
-async function attemptOnce(path: string, body?: unknown): Promise<any> {
+async function attemptOnce(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   {
     let res: Response;
     await paceRequest(path);
+    signal?.throwIfAborted();
+    // bound every request: without this a single hung fetch wedges the whole
+    // serialized queue and blocks every later tool call for the process lifetime.
+    // A cancelled call aborts its request too.
+    const timeout = AbortSignal.timeout(15_000);
     try {
       // Every ACTUAL request advances the pacer, not just the first attempt of a
       // call. The gap Scryfall's guidelines ask for is between requests, and a
@@ -271,11 +282,11 @@ async function attemptOnce(path: string, body?: unknown): Promise<any> {
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        // bound every request: without this a single hung fetch wedges the whole
-        // serialized queue and blocks every later tool call for the process lifetime
-        signal: AbortSignal.timeout(15_000),
+        signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       });
     } catch (err) {
+      // A cancellation is the caller's answer, not a transient failure: never retried.
+      if (signal?.aborted) throw err;
       // A dropped connection or the 15s timeout: transient by nature, so worth one
       // more try rather than surfacing as a hard failure to the model.
       throw new RetryableError(err instanceof Error ? err : new Error(String(err)));
@@ -294,6 +305,7 @@ async function attemptOnce(path: string, body?: unknown): Promise<any> {
       // Written without the literal call syntax on purpose: smoke phase 2 counts
       // fetch sites with a regex over the raw source, comments included, so
       // naming it here reds that scan.
+      if (signal?.aborted) throw err;
       throw new RetryableError(err instanceof Error ? err : new Error(String(err)));
     }
     let json: any;
@@ -487,7 +499,8 @@ function asText(value: unknown) {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
 }
 
-// A /cards/named hit is ONE printing — the most recent unless `set` was given —
+// A /cards/named hit is ONE printing — Scryfall's default printing for the name
+// (usually, but not always, the newest) unless `set` was given —
 // and the raw object only says so through `reprint: true` next to `set_name`.
 // That is enough for a reader who knows Scryfall's data model and not for one
 // who does not: a local model driving this server through a chat UI read
@@ -511,7 +524,7 @@ const PRINTING_ROW = (c: any) => ({
   collector_number: c.collector_number ?? null,
 });
 
-async function withPrintingScope(card: any): Promise<any> {
+async function withPrintingScope(card: any, signal?: AbortSignal): Promise<any> {
   if (!card || typeof card !== "object" || card.object !== "card") return card;
   const where = card.set_name ? `${card.set_name} (${card.set ?? "?"}${card.released_at ? `, ${card.released_at}` : ""})` : "an unnamed set";
   const lead = card.reprint === true
@@ -536,12 +549,20 @@ async function withPrintingScope(card: any): Promise<any> {
     try {
       const terms = oracleIds.map((id) => `oracleid:${id}`);
       const q = encodeURIComponent(terms.length === 1 ? terms[0] : `(${terms.join(" or ")})`);
-      const list: any = await scryfallRequest(`/cards/search?order=released&dir=asc&unique=prints&q=${q}`);
+      // include_variations: a variation (an alternate printing in the same set,
+      // such as an error-corrected reprint) is a printing too. Extras and other
+      // languages stay out: they would multiply the rows without adding a printing.
+      const list: any = await scryfallRequest(
+        `/cards/search?order=released&dir=asc&unique=prints&include_variations=true&q=${q}`,
+        undefined,
+        signal,
+      );
       if (list && Array.isArray(list.data)) {
         printings = list.data.map(PRINTING_ROW);
         total = typeof list.total_cards === "number" ? list.total_cards : printings!.length;
       }
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       // the card is the answer; the list is a courtesy — say it is missing rather than fail the lookup
     }
   }
@@ -626,7 +647,7 @@ const TOOLS = [
   {
     name: "card_named",
     description:
-      "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — the most recent unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
+      "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — Scryfall's default printing for that name (usually, but not always, the newest; `printings` lists them all) unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
     inputSchema: {
       type: "object",
       properties: {
@@ -642,7 +663,7 @@ const TOOLS = [
   {
     name: "card_fuzzy",
     description:
-      "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (the most recent) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
+      "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (Scryfall's default printing for that name: usually, but not always, the newest) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
     inputSchema: {
       type: "object",
       properties: {
@@ -783,10 +804,10 @@ function withUntrustedLabel<A extends unknown[], R extends { content: unknown[] 
 // MCP security audit 2026-11-25: a failed call is a tool result with isError and the reason as text, so
 // the model sees why (a JSON-RPC error is not shown to it by every client). An unknown tool stays a
 // protocol error, as the MCP spec asks.
-function withToolErrors<Q extends { params: { name: string } }, R>(handler: (req: Q) => Promise<R>) {
-  return async (req: Q): Promise<R | { content: { type: "text"; text: string }[]; isError: true }> => {
+function withToolErrors<Q extends { params: { name: string } }, E, R>(handler: (req: Q, extra: E) => Promise<R>) {
+  return async (req: Q, extra: E): Promise<R | { content: { type: "text"; text: string }[]; isError: true }> => {
     try {
-      return await handler(req);
+      return await handler(req, extra);
     } catch (err) {
       if (!TOOLS.some((t) => t.name === req.params.name)) throw err;
       return { content: [{ type: "text" as const, text: err instanceof Error ? err.message : String(err) }], isError: true };
@@ -805,8 +826,9 @@ export function createServer(): Server {
     tools: withAnnotations(TOOLS).map((t) => ({ ...t, inputSchema: { ...t.inputSchema, additionalProperties: false } })),
   }));
 
-  server.setRequestHandler(CallToolRequestSchema, withUntrustedLabel(withToolErrors(async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, withUntrustedLabel(withToolErrors(async (req, extra) => {
     const { name, arguments: args = {} } = req.params;
+    const signal: AbortSignal | undefined = extra?.signal;
     const accepted = acceptedArgsOf(TOOLS, name);
     if (accepted) validateArgs(name, accepted, args as Record<string, unknown>);
     switch (name) {
@@ -815,11 +837,11 @@ export function createServer(): Server {
         const set = optionalString("card_named", "set", args.set);
         let path = `/cards/named?exact=${n}`;
         if (set) path += `&set=${encodeURIComponent(set)}`;
-        return asText(await withPrintingScope(await scryfallRequest(path)));
+        return asText(await withPrintingScope(await scryfallRequest(path, undefined, signal), signal));
       }
       case "card_fuzzy": {
         const n = encodeURIComponent(requiredString("card_fuzzy", "name", args.name));
-        return asText(await withPrintingScope(await scryfallRequest(`/cards/named?fuzzy=${n}`)));
+        return asText(await withPrintingScope(await scryfallRequest(`/cards/named?fuzzy=${n}`, undefined, signal), signal));
       }
       case "card_search": {
         const q = encodeURIComponent(requiredString("card_search", "q", args.q));
@@ -827,7 +849,7 @@ export function createServer(): Server {
         const orderArg = optionalString("card_search", "order", args.order);
         const order = orderArg ? `&order=${encodeURIComponent(orderArg)}` : "";
         const full = optionalBoolean("card_search", "full", args.full);
-        const data: any = await scryfallRequest(`/cards/search?q=${q}&page=${page}${order}`);
+        const data: any = await scryfallRequest(`/cards/search?q=${q}&page=${page}${order}`, undefined, signal);
         // summaries by default: full objects on a broad search burn tokens; full:true for raw.
         // There is deliberately no error branch here: scryfallRequest throws on any
         // non-ok status before returning, and Scryfall answers a zero-result search
@@ -862,7 +884,7 @@ export function createServer(): Server {
           const chunk = identifiers.slice(i, i + COLLECTION_MAX);
           const page: any = await scryfallRequest("/cards/collection", {
             identifiers: chunk,
-          });
+          }, signal);
           if (Array.isArray(page?.data)) found.push(...page.data);
           if (Array.isArray(page?.not_found)) notFound.push(...page.not_found);
         }
@@ -878,7 +900,7 @@ export function createServer(): Server {
         const q = optionalString("card_random", "q", args.q);
         let path = "/cards/random";
         if (q) path += `?q=${encodeURIComponent(q)}`;
-        return asText(await scryfallRequest(path));
+        return asText(await scryfallRequest(path, undefined, signal));
       }
       case "card_rulings": {
         // Both arguments are optional individually and one of the two is required,
@@ -891,13 +913,13 @@ export function createServer(): Server {
           // resolve exact -> id; a miss throws out of scryfallRequest with
           // Scryfall's own details rather than returning empty rulings, which
           // would read as "this card has no rulings"
-          const card = await scryfallRequest(`/cards/named?exact=${encodeURIComponent(name)}`);
+          const card = await scryfallRequest(`/cards/named?exact=${encodeURIComponent(name)}`, undefined, signal);
           id = String(card.id);
         }
-        return asText(await scryfallRequest(`/cards/${encodeURIComponent(id)}/rulings`));
+        return asText(await scryfallRequest(`/cards/${encodeURIComponent(id)}/rulings`, undefined, signal));
       }
       case "bulk_default":
-        return asText(await scryfallRequest("/bulk-data"));
+        return asText(await scryfallRequest("/bulk-data", undefined, signal));
       default:
         // InvalidParams (-32602), the code the MCP spec uses for an unknown tool; a
         // plain Error would reach the client as InternalError (-32603).
