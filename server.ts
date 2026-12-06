@@ -1,10 +1,12 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 
-// scryfall etiquette: ~100ms between requests + descriptive UA; SCRYFALL_CONTACT env adds a contact
+// scryfall etiquette: 100ms between requests (500ms on the 2/s endpoints) + descriptive UA; SCRYFALL_CONTACT env adds a contact
 const SCRYFALL = "https://api.scryfall.com";
 // SCRYFALL_CONTACT is free text from the .mcpb install dialog and goes straight
 // into a header. fetch refuses a header value holding CR, LF or NUL, so a pasted
@@ -28,6 +30,14 @@ function contactFromEnv(): string {
 const CONTACT = contactFromEnv();
 const UA = `mcp-scryfall/2.0 (${CONTACT})`;
 const DELAY_MS = 100;
+// Scryfall's documented hard limits (https://scryfall.com/docs/api/rate-limits):
+// /cards/search, /cards/named, /cards/random and /cards/collection take 2 requests
+// per second; every other method 10 per second. A 429 locks the client out for 30 s.
+const SLOW_DELAY_MS = 500;
+const SLOW_PATHS = ["/cards/search", "/cards/named", "/cards/random", "/cards/collection"];
+function isSlowPath(path: string): boolean {
+  return SLOW_PATHS.some((p) => path === p || path.startsWith(`${p}?`));
+}
 
 // serialize through one chain: the SDK dispatches handlers concurrently, so a
 // bare timestamp check would let parallel calls fire together and breach the delay.
@@ -37,21 +47,29 @@ const DELAY_MS = 100;
 // retried call's second and third fetches left the timestamp sitting at the first
 // attempt, so the next queued call read that stale gap as "well past 100 ms" and
 // fired ~1 ms behind the retry -- on the 429 path, where the etiquette matters most.
+// The pacing wait itself is in paceRequest, run before every fetch, so a retry is
+// paced like any other request.
 let lastCall = 0;
+let lastSlowCall = 0;
 let queue: Promise<unknown> = Promise.resolve();
 function rateLimited<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(async () => {
-    const elapsed = Date.now() - lastCall;
-    if (elapsed < DELAY_MS) {
-      await new Promise((r) => setTimeout(r, DELAY_MS - elapsed));
-    }
-    return fn();
-  });
+  const run = queue.then(fn);
   queue = run.then(
     () => undefined,
     () => undefined,
   );
   return run;
+}
+
+// Wait out whatever is left of the gap this request owes: 100 ms since any request,
+// and 500 ms since the last request to a 2/s endpoint when this is one. Each wait
+// is bounded by its own delay, so a wall clock stepped backwards (elapsed < 0)
+// costs at most one delay instead of the size of the step.
+async function paceRequest(path: string): Promise<void> {
+  const now = Date.now();
+  const owed = (since: number, gap: number) => Math.min(gap, Math.max(0, gap - (now - since)));
+  const wait = Math.max(owed(lastCall, DELAY_MS), isSlowPath(path) ? owed(lastSlowCall, SLOW_DELAY_MS) : 0);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
 }
 
 // Scryfall's API guidelines ask clients to cache; card data is effectively static
@@ -141,6 +159,12 @@ async function scryfallRequest(path: string, body?: unknown): Promise<any> {
     if (hit !== undefined) return hit;
   }
   return rateLimited(async () => {
+    // Checked again inside the queue: an identical GET queued behind this one's
+    // twin saw an empty cache when it was queued, and the twin may have filled it.
+    if (cacheable(path, body)) {
+      const hit = cacheGet(path);
+      if (hit !== undefined) return hit;
+    }
     return attemptWithRetry(path, body);
   });
 }
@@ -221,12 +245,15 @@ class RetryableError extends Error {
   }
 }
 
-// A non-JSON body is not transient: it is a rejected request or a changed API,
-// and it answers the same however many times it is asked. Left un-retried on
-// purpose -- the same reasoning as 404.
+// A non-JSON body on a 2xx or a 4xx is not transient: it is a rejected request or
+// a changed API, and it answers the same however many times it is asked. Left
+// un-retried on purpose -- the same reasoning as 404. A non-JSON 429 or 5xx is
+// different: a gateway or CDN in front of Scryfall answers those with an HTML page,
+// and the status, not the body, says whether to try again.
 async function attemptOnce(path: string, body?: unknown): Promise<any> {
   {
     let res: Response;
+    await paceRequest(path);
     try {
       // Every ACTUAL request advances the pacer, not just the first attempt of a
       // call. The gap Scryfall's guidelines ask for is between requests, and a
@@ -235,6 +262,7 @@ async function attemptOnce(path: string, body?: unknown): Promise<any> {
       // it. Retries run inside the serialized queue, so nothing else can be
       // between this stamp and this fetch.
       lastCall = Date.now();
+      if (isSlowPath(path)) lastSlowCall = lastCall;
       res = await fetch(`${SCRYFALL}${path}`, {
         method: body === undefined ? "GET" : "POST",
         headers: {
@@ -272,9 +300,14 @@ async function attemptOnce(path: string, body?: unknown): Promise<any> {
     try {
       json = JSON.parse(raw);
     } catch {
-      throw new Error(
+      const err = new Error(
         `Scryfall ${path} returned non-JSON (status ${res.status}): ${raw.slice(0, 200)}`,
       );
+      if (res.status === 429 || res.status >= 500) {
+        pendingRetryAfter = retryAfterMs(res);
+        throw new RetryableError(err);
+      }
+      throw err;
     }
     if (!res.ok) {
       // Scryfall error bodies are {object:"error", code, status, details}; surface details
@@ -292,6 +325,15 @@ async function attemptOnce(path: string, body?: unknown): Promise<any> {
   }
 }
 
+// A per-face value in face order, joined with the divider; a face without one
+// keeps its slot as an empty string so each value stays with its face. null when
+// no face has the value (or the card has no faces).
+function perFace(card: any, field: string): string | null {
+  const faces: any[] = Array.isArray(card.card_faces) ? card.card_faces : [];
+  const values = faces.map((f) => (typeof f?.[field] === "string" ? f[field] : ""));
+  return values.some((v) => v !== "") ? values.join(" // ") : null;
+}
+
 // Keys are always present (null when the card has no value) so a caller can
 // tell "this card has no power" from "this field wasn't returned".
 function summarizeCard(card: any) {
@@ -302,8 +344,13 @@ function summarizeCard(card: any) {
       card.mana_cost ??
       card.card_faces?.map((f: any) => f.mana_cost).filter(Boolean).join(" // ") ??
       null,
-    type_line: card.type_line ?? null,
-    cmc: card.cmc ?? null,
+    // A reversible card carries type_line and cmc on its faces only; a transform or
+    // modal card carries power and toughness on its faces only.
+    type_line: card.type_line ?? perFace(card, "type_line"),
+    cmc:
+      card.cmc ??
+      card.card_faces?.find((f: any) => typeof f?.cmc === "number")?.cmc ??
+      null,
     set: card.set ?? null,
     collector_number: card.collector_number ?? null,
     // rules text is the point of this server; without it every summary row
@@ -313,8 +360,8 @@ function summarizeCard(card: any) {
       card.oracle_text ??
       card.card_faces?.map((f: any) => f.oracle_text).filter(Boolean).join("\n//\n") ??
       null,
-    power: card.power ?? null,
-    toughness: card.toughness ?? null,
+    power: card.power ?? perFace(card, "power"),
+    toughness: card.toughness ?? perFace(card, "toughness"),
     color_identity: card.color_identity ?? null,
     // the one legality worth carrying inline: deck-list checking is the common
     // batch use, and the full legalities map is ~20 keys of mostly noise
@@ -412,7 +459,9 @@ function resolvePage(raw: unknown): number {
   if (typeof raw === "string" && raw.trim() === "") return 1;
   const n =
     typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
-  if (!Number.isInteger(n) || n < 1) {
+  // Safe integers only: a larger number serializes in exponent form ("1e+21"),
+  // which Scryfall reads as some other page while the envelope echoes this one.
+  if (!Number.isSafeInteger(n) || n < 1) {
     throw new Error(
       `card_search: page must be an integer >= 1 — got ${JSON.stringify(raw)}`,
     );
@@ -471,9 +520,22 @@ async function withPrintingScope(card: any): Promise<any> {
 
   let printings: any[] | undefined;
   let total: number | undefined;
-  if (typeof card.oracle_id === "string" && card.oracle_id) {
+  // A reversible card has no top-level oracle_id; its faces carry one each
+  // (usually the same one twice).
+  const oracleIds: string[] =
+    typeof card.oracle_id === "string" && card.oracle_id
+      ? [card.oracle_id]
+      : [
+          ...new Set<string>(
+            (Array.isArray(card.card_faces) ? card.card_faces : [])
+              .map((f: any) => f?.oracle_id)
+              .filter((id: unknown): id is string => typeof id === "string" && id !== ""),
+          ),
+        ];
+  if (oracleIds.length > 0) {
     try {
-      const q = encodeURIComponent(`oracleid:${card.oracle_id}`);
+      const terms = oracleIds.map((id) => `oracleid:${id}`);
+      const q = encodeURIComponent(terms.length === 1 ? terms[0] : `(${terms.join(" or ")})`);
       const list: any = await scryfallRequest(`/cards/search?order=released&dir=asc&unique=prints&q=${q}`);
       if (list && Array.isArray(list.data)) {
         printings = list.data.map(PRINTING_ROW);
@@ -676,7 +738,7 @@ const TOOLS = [
   {
     name: "bulk_default",
     description:
-      "List Scryfall bulk-data endpoints. Returns an array of items carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL — one card object per line, not a single JSON array. Useful for offline corpus building.",
+      "List Scryfall bulk-data endpoints. Returns Scryfall's List object; its data array holds one item per dataset, carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL, one object per line, not a single JSON array; each line is the kind of object its dataset holds: card objects for the card datasets, ruling objects for rulings, tag objects for the tag datasets. Useful for offline corpus building.",
     inputSchema: { type: "object", properties: {} },
   },
 ];
@@ -837,7 +899,9 @@ export function createServer(): Server {
       case "bulk_default":
         return asText(await scryfallRequest("/bulk-data"));
       default:
-        throw new Error(`Unknown tool: ${name}`);
+        // InvalidParams (-32602), the code the MCP spec uses for an unknown tool; a
+        // plain Error would reach the client as InternalError (-32603).
+        throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
     }
   })));
 

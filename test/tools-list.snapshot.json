@@ -6,7 +6,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "List Scryfall bulk-data endpoints. Returns an array of items carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL — one card object per line, not a single JSON array. Useful for offline corpus building.",
+    "description": "List Scryfall bulk-data endpoints. Returns Scryfall's List object; its data array holds one item per dataset, carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL, one object per line, not a single JSON array; each line is the kind of object its dataset holds: card objects for the card datasets, ruling objects for rulings, tag objects for the tag datasets. Useful for offline corpus building.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {},
