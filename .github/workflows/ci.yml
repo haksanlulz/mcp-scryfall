@@ -26,8 +26,10 @@ jobs:
         # ^20.19 || >=22.12, so `npm ci` cannot install on 18 here. The server
         # itself runs under tsx, and the one build that exists (the .mcpb bundle,
         # below) is built on this same matrix -- so nothing proves 18, and the
-        # bundle's manifest says >=20 for that reason.
-        node: ["20", "22"]
+        # bundle's manifest says >=20 for that reason. vitest 5 itself declares
+        # node ^22.12 || ^24 || >=26, so the test job runs on 22 and 24; the bundle
+        # job below, which runs no vitest, keeps 20 and 22.
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

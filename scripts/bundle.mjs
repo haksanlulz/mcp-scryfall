@@ -22,12 +22,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { probeDir, shellQuote } from "./bundle-lib.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BUILD = join(ROOT, "build");
 const DIST = join(ROOT, "dist");
 const STAGE = join(BUILD, "bundle");
-const PROBE = join(BUILD, "probe");
 const MCPB_VERSION = "2.1.2"; // pinned: an unpinned toolchain is a silent drift channel
 const EXPECTED_TOOLS = [
   "bulk_default",
@@ -39,28 +39,9 @@ const EXPECTED_TOOLS = [
   "card_search",
 ];
 
-// shell:true is needed on Windows to resolve npm and npx, which are .cmd shims and
-// are not executable on their own -- and a shell re-splits the joined argv on
-// whitespace. STAGE, PROBE and the packed `out` path are all built from ROOT, i.e.
-// the clone location, so a clone under "My Projects" or "Google Drive" turned
-// `mcpb pack <STAGE> <out>` into four arguments and failed with a message pointing
-// at mcpb rather than at the path. manifest.json declares darwin, win32 and linux.
-//
-// Deliberately not JSON.stringify: it escapes backslashes, and cmd.exe does no
-// escape processing inside double quotes, so a Windows path would arrive with every
-// separator doubled.
-function shellQuote(arg) {
-  if (!/[\s"'$`\\]/.test(arg)) return arg;
-  // cmd.exe: double quotes group and nothing inside them is unescaped. A Windows
-  // path cannot contain a double quote, so this covers everything run() is passed.
-  if (process.platform === "win32") return `"${arg}"`;
-  // sh: single quotes are literal; close, escape, reopen to carry an embedded one.
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
 function run(label, cmd, args, opts = {}) {
   console.log(`\n> ${label}`);
-  const r = spawnSync(cmd, args.map(shellQuote), { stdio: "inherit", shell: true, ...opts });
+  const r = spawnSync(cmd, args.map((a) => shellQuote(a)), { stdio: "inherit", shell: true, ...opts });
   if (r.status !== 0) {
     console.error(`FAILED: ${label} (exit ${r.status})`);
     process.exit(1);
@@ -118,6 +99,7 @@ console.log(`\npacked: ${out} (${(statSync(out).size / 1024 / 1024).toFixed(1)} 
 
 /* ------------------------------------------------- probe the packed artifact */
 
+const PROBE = probeDir();
 run("mcpb unpack", "npx", ["-y", `@anthropic-ai/mcpb@${MCPB_VERSION}`, "unpack", out, PROBE]);
 
 const probeEntry = join(PROBE, manifest.server.entry_point);
@@ -191,6 +173,7 @@ try {
   check(`bundle: probe error: ${e.message}`, false, stderr.slice(-400));
 } finally {
   child.kill();
+  try { rmSync(PROBE, { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 console.log(failed ? "\nBundle probe FAILED." : "\nBundle packed and probed.");
