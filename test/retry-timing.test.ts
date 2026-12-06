@@ -88,7 +88,7 @@ async function gapAcrossOneRetry(
         : res({ object: "card", name: cardName }, 200);
     }),
   );
-  const call = client.callTool({ name: "card_named", arguments: { name: cardName } });
+  const call = client.callTool({ name: "card_rulings", arguments: { id: cardName } });
   await vi.advanceTimersByTimeAsync(RUN_MS);
   await call;
   expect(at).toHaveLength(2);
@@ -158,7 +158,7 @@ describe("Retry-After", () => {
           : res({ object: "card", name: "Card R00" }, 200);
       }),
     );
-    const call = client.callTool({ name: "card_named", arguments: { name: "Card R00" } });
+    const call = client.callTool({ name: "card_rulings", arguments: { id: "Card R00" } });
     await vi.advanceTimersByTimeAsync(RUN_MS);
     await call;
     expect(at).toHaveLength(3);
@@ -191,8 +191,8 @@ describe("pacing across calls", () => {
     );
     // Both in flight at once: B is queued behind A, which is the case the limiter
     // exists for. Different card names, so B is not served from A's cache entry.
-    const a = client.callTool({ name: "card_named", arguments: { name: "Card P1" } });
-    const b = client.callTool({ name: "card_named", arguments: { name: "Card P2" } });
+    const a = client.callTool({ name: "card_rulings", arguments: { id: "Card P1" } });
+    const b = client.callTool({ name: "card_rulings", arguments: { id: "Card P2" } });
     await vi.advanceTimersByTimeAsync(RUN_MS);
     await Promise.all([a, b]);
     expect(at).toHaveLength(3);
@@ -219,7 +219,7 @@ describe("retry timing", () => {
         return res(DOWN, 503, { "retry-after": "5" });
       }),
     );
-    const a = client.callTool({ name: "card_named", arguments: { name: "Card A" } });
+    const a = client.callTool({ name: "card_rulings", arguments: { id: "Card A" } });
     const aRejects = expect(toolError(a)).rejects.toThrow(/upstream down/);
     await vi.advanceTimersByTimeAsync(RUN_MS);
     await aRejects;
@@ -242,7 +242,7 @@ describe("retry timing", () => {
         return res({ object: "card", name: "Card B" }, 200);
       }),
     );
-    const b = client.callTool({ name: "card_named", arguments: { name: "Card B" } });
+    const b = client.callTool({ name: "card_rulings", arguments: { id: "Card B" } });
     await vi.advanceTimersByTimeAsync(RUN_MS);
     await b;
     expect(at).toHaveLength(2);

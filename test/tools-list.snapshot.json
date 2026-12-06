@@ -6,7 +6,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "List Scryfall bulk-data endpoints. Returns an array of items carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL — one card object per line, not a single JSON array. Useful for offline corpus building.",
+    "description": "List Scryfall bulk-data endpoints. Returns Scryfall's List object; its data array holds one item per dataset, carrying type, name, updated_at, compressed_size and jsonl_download_uri; the caller fetches jsonl_download_uri directly. Payloads are gzipped JSONL, one object per line, not a single JSON array; each line is the kind of object its dataset holds: card objects for the card datasets, ruling objects for rulings, tag objects for the tag datasets. Useful for offline corpus building.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {},
@@ -79,7 +79,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (the most recent) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
+    "description": "Fuzzy-name lookup of a Magic card. Handles typos, partial names, and alternate spellings. Returns the full card object for ONE printing (Scryfall's default printing for that name: usually, but not always, the newest) plus the same `printings` list, `first_printing` and record_scope as card_named — the set fields are that printing's, not the card's origin. No close match surfaces as an error carrying Scryfall's details. Use when the caller's spelling may be wrong or incomplete.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -102,7 +102,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — the most recent unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
+    "description": "Exact-name lookup of a Magic card. Returns the full Scryfall card object (oracle_text, mana_cost, type_line, P/T, legalities, etc.) on a hit, plus a record_scope line. The object is ONE printing — Scryfall's default printing for that name (usually, but not always, the newest; `printings` lists them all) unless `set` is given — so `set`/`set_name`/`released_at` describe that printing, not where the card first appeared; `reprint: true` means it debuted earlier. The response also carries `printings` (every printing, oldest first: set, set_name, released_at, rarity, collector_number), `printings_count` and `first_printing`, and record_scope says all of this in words. A miss (no card by that exact name) surfaces as an error carrying Scryfall's details; try card_fuzzy instead. Use when the caller has the exact card name.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

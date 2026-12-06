@@ -131,6 +131,14 @@ try {
     card?.object === "card" && card?.name === "Black Lotus",
     `object=${card?.object} name=${card?.name}`);
 
+  // Through the server's own handler, not a direct upstream fetch: phase 3's
+  // fuzzy check bypasses the MCP layer and so cannot see a break in it.
+  const fuzzy = payload(await session.rpc("tools/call",
+    { name: "card_fuzzy", arguments: { name: "lighming bolt" } }));
+  check("stdio: card_fuzzy resolves a misspelling",
+    fuzzy?.object === "card" && fuzzy?.name === "Lightning Bolt",
+    `object=${fuzzy?.object} name=${fuzzy?.name}`);
+
   const search = payload(await session.rpc("tools/call",
     { name: "card_search", arguments: { q: "is:fetchland" } }));
   check("stdio: card_search summarizes with oracle_text",

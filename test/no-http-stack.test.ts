@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { httpStackOffenders } from "./helpers.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -33,23 +34,11 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
  * executed path and every hono/express advisory against this repo just became
  * live.
  */
-const TRANSPORT_IMPORT = /@modelcontextprotocol\/sdk\/server\/(\w+)\.js/g;
-const ALLOWED_TRANSPORTS = new Set(["stdio", "index"]);
-
 describe("dependency surface", () => {
   it("imports only the stdio transport, never an HTTP one", () => {
     const offenders: string[] = [];
     for (const f of ["index.ts", "server.ts"]) {
-      const src = readFileSync(join(ROOT, f), "utf8");
-      for (const m of src.matchAll(TRANSPORT_IMPORT)) {
-        if (!ALLOWED_TRANSPORTS.has(m[1])) offenders.push(`${f}: ${m[0]}`);
-      }
-      // The HTTP transports are also reachable by these names.
-      for (const bad of ["streamableHttp", "sse", "express", "hono"]) {
-        if (new RegExp(`from ["'][^"']*${bad}`, "i").test(src)) {
-          offenders.push(`${f}: imports ${bad}`);
-        }
-      }
+      offenders.push(...httpStackOffenders(f, readFileSync(join(ROOT, f), "utf8")));
     }
     expect(offenders).toEqual([]);
   });
