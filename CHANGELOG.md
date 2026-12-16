@@ -17,6 +17,7 @@ Planned as 2.0.0, because the first change below breaks a program that reads res
 
 ### Added
 
+- The server sends `instructions` on initialize: verify card names with one `card_collection` call (parameter `identifiers`) and read `not_found`.
 - MCP tool annotations on every tool.
 - `card_named` and `card_fuzzy` carry every printing inline, oldest first, with `first_printing`, and a `record_scope` sentence saying the result is one printing and whether it is a reprint.
 - A test holding the whole `tools/list` in a reviewed snapshot.
