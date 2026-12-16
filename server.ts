@@ -818,7 +818,13 @@ function withToolErrors<Q extends { params: { name: string } }, E, R>(handler: (
 export function createServer(): Server {
   const server = new Server(
     { name: "mcp-scryfall", version: "2.0.0" },
-    { capabilities: { tools: {} } },
+    {
+      capabilities: { tools: {} },
+      instructions:
+        "Verify card names before writing a decklist: one card_collection call takes the whole list " +
+        "(parameter `identifiers`, not `names`; strings or {name} / {id} / {name, set} / {set, collector_number} objects). " +
+        "Read not_found: every identifier Scryfall could not resolve is listed there, and a name is unverified until it is absent from it.",
+    },
   );
 
   // App standard MCP-3: every schema says additionalProperties: false, which validateArgs already enforces.
